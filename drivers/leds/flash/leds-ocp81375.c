@@ -3,16 +3,21 @@
  * OCP81375 dual LED flash driver.
  *
  * The OCP81375 (Orient-Chip) is a synchronous boost flash LED driver
- * with two independent current sources. This driver exposes LED1 as a
- * single led-class-flash device with torch and flash modes:
+ * with two independent current sources. This driver exposes both
+ * channels as led-class-flash devices with torch and flash modes:
  *
- *   torch: 128 levels, I = (code + 1) * 3.9mA  (3.9mA .. 499.2mA)
+ *   torch: 128 levels, I = (code + 1) * 3.9mA   (3.9mA .. 499.2mA)
  *   flash: 128 levels, I = (code + 1) * 15.63mA (15.63mA .. 2A)
+ *
+ * Flash timeout codes (TIMING_CONFIG low nibble), measured on KL4
+ * hardware: codes 0-9 step 40ms (40ms .. 400ms), codes 10-15 step
+ * 200ms (600ms .. 1600ms).
  *
  * Register layout, scaling and the initialization sequence
  * (ENABLE=0, BOOST_CONFIG=0x09, TIMING_CONFIG=0x1f) follow the
  * OCP81375 datasheet (rev 1.3) and vendor (MediaTek) drivers for the
- * OCP81373/OCP81375 family. LED2 is kept disabled.
+ * OCP81373/OCP81375 family. On KL4, LED1 is the rear flash LED and
+ * LED2 is the front flash LED (both verified by lighting tests).
  */
 
 #include <linux/i2c.h>
@@ -39,25 +44,28 @@
 #define OCP81375_REG_LAST_FLASH	0x0d
 
 #define OCP81375_DEVICE_ID	0x3a
+#define OCP81375_NUM_LEDS	2
 
 /* ENABLE register bits */
 #define OCP81375_ENABLE_MASK	0x0f
 #define OCP81375_MODE_TORCH	0x08
 #define OCP81375_MODE_FLASH	0x0c
-#define OCP81375_LED1_EN	BIT(0)
-#define OCP81375_TORCH_SET	(OCP81375_MODE_TORCH | OCP81375_LED1_EN)
-#define OCP81375_FLASH_SET	(OCP81375_MODE_FLASH | OCP81375_LED1_EN)
-#define OCP81375_FLASH_GET_MASK	(OCP81375_MODE_FLASH | OCP81375_LED1_EN)
+#define OCP81375_LED_EN(ch)	BIT(ch)
+#define OCP81375_TORCH_SET(ch)	(OCP81375_MODE_TORCH | OCP81375_LED_EN(ch))
+#define OCP81375_FLASH_SET(ch)	(OCP81375_MODE_FLASH | OCP81375_LED_EN(ch))
 
 #define OCP81375_BRIGHTNESS_MASK	0x7f
 
-/* FLAG1 register bits */
+/* FLAG1 register bits (timeout confirmed on KL4; short bits per
+ * OCP81373-family vendor drivers, LED2 bit assumed symmetric).
+ */
 #define OCP81375_FLAG1_TIMEOUT		BIT(0)
 #define OCP81375_FLAG1_THERMAL		BIT(2)
-#define OCP81375_FLAG1_LED1_SHORT	BIT(5)
+#define OCP81375_FLAG1_SHORT(ch)	BIT(5 + (ch))
 
-/* TIMING_CONFIG: flash timeout in low nibble, 40ms steps */
+/* TIMING_CONFIG: flash timeout code in low nibble */
 #define OCP81375_TIMEOUT_MASK	0x0f
+#define OCP81375_TIMEOUT_MAX_CODE	15
 
 #define OCP81375_INIT_BOOST_CFG		0x09
 #define OCP81375_INIT_TIMING_CFG	0x1f
@@ -71,16 +79,69 @@
 #define OCP81375_IFLASH_STPUA	15630
 
 #define OCP81375_FLASHTO_MINUS	40000
-#define OCP81375_FLASHTO_MAXUS	640000
+#define OCP81375_FLASHTO_MAXUS	1600000
 #define OCP81375_FLASHTO_STPUS	40000
+
+struct ocp81375_priv;
+
+struct ocp81375_chip {
+	struct regmap *regmap;
+	struct mutex lock;
+	struct ocp81375_priv *privs[OCP81375_NUM_LEDS];
+};
 
 struct ocp81375_priv {
 	struct device *dev;
-	struct regmap *regmap;
-	struct mutex lock;
+	struct ocp81375_chip *chip;
+	int ch;
 	struct led_classdev_flash flash;
 	struct v4l2_flash *v4l2_flash;
 };
+
+static unsigned int ocp81375_flash_reg(int ch)
+{
+	return OCP81375_REG_FLASH_LED1 + ch;
+}
+
+static unsigned int ocp81375_torch_reg(int ch)
+{
+	return OCP81375_REG_TORCH_LED1 + ch;
+}
+
+/* Caller must hold chip->lock. */
+static int ocp81375_enable_on(struct ocp81375_priv *priv, unsigned int mode)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(priv->chip->regmap, OCP81375_REG_ENABLE, &val);
+	if (ret)
+		return ret;
+
+	val = (val & (OCP81375_LED_EN(0) | OCP81375_LED_EN(1))) |
+	      mode | OCP81375_LED_EN(priv->ch);
+
+	return regmap_update_bits(priv->chip->regmap, OCP81375_REG_ENABLE,
+				  OCP81375_ENABLE_MASK, val);
+}
+
+/* Caller must hold chip->lock. */
+static int ocp81375_enable_off(struct ocp81375_priv *priv)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(priv->chip->regmap, OCP81375_REG_ENABLE, &val);
+	if (ret)
+		return ret;
+
+	val &= ~OCP81375_LED_EN(priv->ch);
+	if (!(val & (OCP81375_LED_EN(0) | OCP81375_LED_EN(1))))
+		val &= ~OCP81375_ENABLE_MASK;
+
+	return regmap_update_bits(priv->chip->regmap, OCP81375_REG_ENABLE,
+				  OCP81375_ENABLE_MASK, val);
+}
 
 static int ocp81375_torch_brightness_set(struct led_classdev *lcdev,
 					 enum led_brightness level)
@@ -89,25 +150,19 @@ static int ocp81375_torch_brightness_set(struct led_classdev *lcdev,
 		container_of(lcdev, struct ocp81375_priv, flash.led_cdev);
 	int ret;
 
-	mutex_lock(&priv->lock);
+	mutex_lock(&priv->chip->lock);
 
 	if (level != LED_OFF) {
-		ret = regmap_update_bits(priv->regmap, OCP81375_REG_TORCH_LED1,
+		ret = regmap_update_bits(priv->chip->regmap,
+					 ocp81375_torch_reg(priv->ch),
 					 OCP81375_BRIGHTNESS_MASK, level - 1);
-		if (ret)
-			goto unlock;
-
-		ret = regmap_write(priv->regmap, OCP81375_REG_TORCH_LED2, 0);
-		if (ret)
-			goto unlock;
+		if (!ret)
+			ret = ocp81375_enable_on(priv, OCP81375_MODE_TORCH);
+	} else {
+		ret = ocp81375_enable_off(priv);
 	}
 
-	ret = regmap_update_bits(priv->regmap, OCP81375_REG_ENABLE,
-				 OCP81375_ENABLE_MASK,
-				 level != LED_OFF ? OCP81375_TORCH_SET : 0);
-
-unlock:
-	mutex_unlock(&priv->lock);
+	mutex_unlock(&priv->chip->lock);
 	return ret;
 }
 
@@ -116,18 +171,19 @@ static enum led_brightness ocp81375_torch_brightness_get(
 {
 	struct ocp81375_priv *priv =
 		container_of(lcdev, struct ocp81375_priv, flash.led_cdev);
+	struct ocp81375_chip *chip = priv->chip;
 	unsigned int val;
 	int ret;
 
-	mutex_lock(&priv->lock);
+	mutex_lock(&chip->lock);
 
-	ret = regmap_read(priv->regmap, OCP81375_REG_ENABLE, &val);
-	if (ret || (val & OCP81375_FLASH_GET_MASK) != OCP81375_TORCH_SET) {
+	ret = regmap_read(chip->regmap, OCP81375_REG_ENABLE, &val);
+	if (ret || (val & OCP81375_ENABLE_MASK) != OCP81375_TORCH_SET(priv->ch)) {
 		ret = LED_OFF;
 		goto unlock;
 	}
 
-	ret = regmap_read(priv->regmap, OCP81375_REG_TORCH_LED1, &val);
+	ret = regmap_read(chip->regmap, ocp81375_torch_reg(priv->ch), &val);
 	if (ret) {
 		ret = LED_OFF;
 		goto unlock;
@@ -136,7 +192,7 @@ static enum led_brightness ocp81375_torch_brightness_get(
 	ret = (val & OCP81375_BRIGHTNESS_MASK) + 1;
 
 unlock:
-	mutex_unlock(&priv->lock);
+	mutex_unlock(&chip->lock);
 	return ret;
 }
 
@@ -149,12 +205,11 @@ static int ocp81375_flash_brightness_set(struct led_classdev_flash *fled_cdev,
 	u32 val = (brightness - s->min) / s->step;
 	int ret;
 
-	mutex_lock(&priv->lock);
-	ret = regmap_update_bits(priv->regmap, OCP81375_REG_FLASH_LED1,
+	mutex_lock(&priv->chip->lock);
+	ret = regmap_update_bits(priv->chip->regmap,
+				 ocp81375_flash_reg(priv->ch),
 				 OCP81375_BRIGHTNESS_MASK, val);
-	if (!ret)
-		ret = regmap_write(priv->regmap, OCP81375_REG_FLASH_LED2, 0);
-	mutex_unlock(&priv->lock);
+	mutex_unlock(&priv->chip->lock);
 
 	return ret;
 }
@@ -166,11 +221,12 @@ static int ocp81375_flash_strobe_set(struct led_classdev_flash *fled_cdev,
 		container_of(fled_cdev, struct ocp81375_priv, flash);
 	int ret;
 
-	mutex_lock(&priv->lock);
-	ret = regmap_update_bits(priv->regmap, OCP81375_REG_ENABLE,
-				 OCP81375_ENABLE_MASK,
-				 state ? OCP81375_FLASH_SET : 0);
-	mutex_unlock(&priv->lock);
+	mutex_lock(&priv->chip->lock);
+	if (state)
+		ret = ocp81375_enable_on(priv, OCP81375_MODE_FLASH);
+	else
+		ret = ocp81375_enable_off(priv);
+	mutex_unlock(&priv->chip->lock);
 
 	return ret;
 }
@@ -180,17 +236,18 @@ static int ocp81375_flash_strobe_get(struct led_classdev_flash *fled_cdev,
 {
 	struct ocp81375_priv *priv =
 		container_of(fled_cdev, struct ocp81375_priv, flash);
+	struct ocp81375_chip *chip = priv->chip;
 	unsigned int val;
 	int ret;
 
-	mutex_lock(&priv->lock);
-	ret = regmap_read(priv->regmap, OCP81375_REG_ENABLE, &val);
-	mutex_unlock(&priv->lock);
+	mutex_lock(&chip->lock);
+	ret = regmap_read(chip->regmap, OCP81375_REG_ENABLE, &val);
+	mutex_unlock(&chip->lock);
 	if (ret)
 		return ret;
 
 	/* Mode bits are auto-cleared by the chip on flash timeout. */
-	*state = (val & OCP81375_FLASH_GET_MASK) == OCP81375_FLASH_GET_MASK;
+	*state = (val & OCP81375_ENABLE_MASK) == OCP81375_FLASH_SET(priv->ch);
 	return 0;
 }
 
@@ -203,12 +260,18 @@ static int ocp81375_flash_timeout_set(struct led_classdev_flash *fled_cdev,
 	u32 val = (timeout - s->min) / s->step;
 	int ret;
 
-	val = min(val, (u32)OCP81375_TIMEOUT_MASK);
+	/*
+	 * The setting grid is 40ms steps, but the hardware code table
+	 * is 40ms steps for codes 0-9 and 200ms steps for codes
+	 * 10-15 (600ms..1600ms). Requests above the code-15 duration
+	 * clamp to code 15.
+	 */
+	val = min(val, (u32)OCP81375_TIMEOUT_MAX_CODE);
 
-	mutex_lock(&priv->lock);
-	ret = regmap_update_bits(priv->regmap, OCP81375_REG_TIMING_CFG,
+	mutex_lock(&priv->chip->lock);
+	ret = regmap_update_bits(priv->chip->regmap, OCP81375_REG_TIMING_CFG,
 				 OCP81375_TIMEOUT_MASK, val);
-	mutex_unlock(&priv->lock);
+	mutex_unlock(&priv->chip->lock);
 
 	return ret;
 }
@@ -217,13 +280,14 @@ static int ocp81375_fault_get(struct led_classdev_flash *fled_cdev, u32 *fault)
 {
 	struct ocp81375_priv *priv =
 		container_of(fled_cdev, struct ocp81375_priv, flash);
+	struct ocp81375_chip *chip = priv->chip;
 	unsigned int val;
 	u32 led_faults = 0;
 	int ret;
 
-	mutex_lock(&priv->lock);
-	ret = regmap_read(priv->regmap, OCP81375_REG_FLAG1, &val);
-	mutex_unlock(&priv->lock);
+	mutex_lock(&chip->lock);
+	ret = regmap_read(chip->regmap, OCP81375_REG_FLAG1, &val);
+	mutex_unlock(&chip->lock);
 	if (ret)
 		return ret;
 
@@ -231,7 +295,7 @@ static int ocp81375_fault_get(struct led_classdev_flash *fled_cdev, u32 *fault)
 		led_faults |= LED_FAULT_TIMEOUT;
 	if (val & OCP81375_FLAG1_THERMAL)
 		led_faults |= LED_FAULT_OVER_TEMPERATURE;
-	if (val & OCP81375_FLAG1_LED1_SHORT)
+	if (val & OCP81375_FLAG1_SHORT(priv->ch))
 		led_faults |= LED_FAULT_SHORT_CIRCUIT;
 
 	*fault = led_faults;
@@ -334,102 +398,125 @@ static void ocp81375_init_flash_properties(struct ocp81375_priv *priv,
 
 static int ocp81375_probe(struct i2c_client *client)
 {
-	struct ocp81375_priv *priv;
+	struct ocp81375_chip *chip;
 	struct fwnode_handle *child;
-	struct led_init_data init_data = {};
-	struct v4l2_flash_config v4l2_config = {};
 	unsigned int id;
 	int ret;
 
-	priv = devm_kzalloc(&client->dev, sizeof(*priv), GFP_KERNEL);
-	if (!priv)
+	chip = devm_kzalloc(&client->dev, sizeof(*chip), GFP_KERNEL);
+	if (!chip)
 		return -ENOMEM;
 
-	priv->dev = &client->dev;
-	mutex_init(&priv->lock);
+	mutex_init(&chip->lock);
 
-	priv->regmap = devm_regmap_init_i2c(client, &ocp81375_regmap_config);
-	if (IS_ERR(priv->regmap))
-		return dev_err_probe(priv->dev, PTR_ERR(priv->regmap),
+	chip->regmap = devm_regmap_init_i2c(client, &ocp81375_regmap_config);
+	if (IS_ERR(chip->regmap))
+		return dev_err_probe(&client->dev, PTR_ERR(chip->regmap),
 				     "Failed to allocate register map\n");
 
-	ret = regmap_read(priv->regmap, OCP81375_REG_DEVICE_ID, &id);
+	ret = regmap_read(chip->regmap, OCP81375_REG_DEVICE_ID, &id);
 	if (ret)
-		return dev_err_probe(priv->dev, ret,
+		return dev_err_probe(&client->dev, ret,
 				     "Failed to read device ID\n");
 	if (id != OCP81375_DEVICE_ID)
-		return dev_err_probe(priv->dev, -ENODEV,
+		return dev_err_probe(&client->dev, -ENODEV,
 				     "Unknown device ID 0x%02x\n", id);
 
 	/* Vendor init sequence: outputs off, boost + timing config,
 	 * then clear latched flags (also releases UVLO per datasheet).
 	 */
-	ret = regmap_update_bits(priv->regmap, OCP81375_REG_ENABLE,
+	ret = regmap_update_bits(chip->regmap, OCP81375_REG_ENABLE,
 				 OCP81375_ENABLE_MASK, 0);
 	if (ret)
-		return dev_err_probe(priv->dev, ret,
+		return dev_err_probe(&client->dev, ret,
 				     "Failed to disable outputs\n");
 
-	ret = regmap_write(priv->regmap, OCP81375_REG_BOOST_CFG,
+	ret = regmap_write(chip->regmap, OCP81375_REG_BOOST_CFG,
 			   OCP81375_INIT_BOOST_CFG);
 	if (ret)
-		return dev_err_probe(priv->dev, ret,
+		return dev_err_probe(&client->dev, ret,
 				     "Failed to configure boost\n");
 
-	ret = regmap_write(priv->regmap, OCP81375_REG_TIMING_CFG,
+	ret = regmap_write(chip->regmap, OCP81375_REG_TIMING_CFG,
 			   OCP81375_INIT_TIMING_CFG);
 	if (ret)
-		return dev_err_probe(priv->dev, ret,
+		return dev_err_probe(&client->dev, ret,
 				     "Failed to configure timing\n");
 
-	ret = regmap_read(priv->regmap, OCP81375_REG_FLAG1, &id);
+	ret = regmap_read(chip->regmap, OCP81375_REG_FLAG1, &id);
 	if (ret)
-		return dev_err_probe(priv->dev, ret,
+		return dev_err_probe(&client->dev, ret,
 				     "Failed to clear flags\n");
 
-	child = device_get_next_child_node(&client->dev, NULL);
-	if (!child) {
-		dev_err(priv->dev, "No child node found\n");
-		return -EINVAL;
-	}
-	init_data.fwnode = child;
+	device_for_each_child_node(&client->dev, child) {
+		struct ocp81375_priv *priv;
+		struct led_init_data init_data = {};
+		struct v4l2_flash_config v4l2_config = {};
+		u32 ch;
 
-	ocp81375_init_flash_properties(priv, child);
-	ret = devm_led_classdev_flash_register_ext(priv->dev, &priv->flash,
-						   &init_data);
-	if (ret) {
-		fwnode_handle_put(child);
-		return dev_err_probe(priv->dev, ret,
-				     "Failed to register flash\n");
+		ret = fwnode_property_read_u32(child, "reg", &ch);
+		if (ret || ch >= OCP81375_NUM_LEDS) {
+			dev_err(&client->dev, "Invalid led reg\n");
+			fwnode_handle_put(child);
+			return -EINVAL;
+		}
+
+		priv = devm_kzalloc(&client->dev, sizeof(*priv), GFP_KERNEL);
+		if (!priv) {
+			fwnode_handle_put(child);
+			return -ENOMEM;
+		}
+
+		priv->dev = &client->dev;
+		priv->chip = chip;
+		priv->ch = ch;
+		chip->privs[ch] = priv;
+
+		ocp81375_init_flash_properties(priv, child);
+		init_data.fwnode = child;
+		ret = devm_led_classdev_flash_register_ext(&client->dev,
+							   &priv->flash,
+							   &init_data);
+		if (ret) {
+			fwnode_handle_put(child);
+			return dev_err_probe(&client->dev, ret,
+					     "Failed to register flash\n");
+		}
+
+		ocp81375_init_v4l2_config(priv, &v4l2_config);
+		priv->v4l2_flash = v4l2_flash_init(&client->dev,
+						   init_data.fwnode,
+						   &priv->flash, NULL,
+						   &v4l2_config);
+		if (IS_ERR(priv->v4l2_flash)) {
+			ret = PTR_ERR(priv->v4l2_flash);
+			fwnode_handle_put(child);
+			return dev_err_probe(&client->dev, ret,
+					     "Failed to register v4l2 flash\n");
+		}
 	}
 
-	ocp81375_init_v4l2_config(priv, &v4l2_config);
-	priv->v4l2_flash = v4l2_flash_init(priv->dev, init_data.fwnode,
-					   &priv->flash, NULL, &v4l2_config);
-	if (IS_ERR(priv->v4l2_flash)) {
-		ret = PTR_ERR(priv->v4l2_flash);
-		fwnode_handle_put(child);
-		return dev_err_probe(priv->dev, ret,
-				     "Failed to register v4l2 flash\n");
-	}
-
-	i2c_set_clientdata(client, priv);
+	i2c_set_clientdata(client, chip);
 	return 0;
 }
 
 static void ocp81375_remove(struct i2c_client *client)
 {
-	struct ocp81375_priv *priv = i2c_get_clientdata(client);
+	struct ocp81375_chip *chip = i2c_get_clientdata(client);
+	unsigned int ch;
 
-	v4l2_flash_release(priv->v4l2_flash);
+	for (ch = 0; ch < OCP81375_NUM_LEDS; ch++) {
+		if (chip->privs[ch])
+			v4l2_flash_release(chip->privs[ch]->v4l2_flash);
+	}
 }
 
 static void ocp81375_shutdown(struct i2c_client *client)
 {
-	struct ocp81375_priv *priv = i2c_get_clientdata(client);
+	struct ocp81375_chip *chip = i2c_get_clientdata(client);
 
-	/* Make sure the LED is off before shutdown. */
-	regmap_update_bits(priv->regmap, OCP81375_REG_ENABLE,
+	/* Make sure both LEDs are off before shutdown. */
+	regmap_update_bits(chip->regmap, OCP81375_REG_ENABLE,
 			   OCP81375_ENABLE_MASK, 0);
 }
 
@@ -451,5 +538,5 @@ static struct i2c_driver ocp81375_driver = {
 module_i2c_driver(ocp81375_driver);
 
 MODULE_AUTHOR("KL4 Project");
-MODULE_DESCRIPTION("OCP81375 LED flash driver");
+MODULE_DESCRIPTION("OCP81375 dual LED flash driver");
 MODULE_LICENSE("GPL");
