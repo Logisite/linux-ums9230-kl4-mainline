@@ -130,6 +130,14 @@
 #define BQ256XX_CHRG_STAT_CHRG_TERM	(BIT(4) | BIT(3))
 
 #define BQ256XX_PG_STAT_MASK		BIT(2)
+
+/* SC76930 status layout (empirically mapped on KL4): REG08 is
+ * static (0x52 in all states) and does not encode BQ25601-style
+ * VBUS/charge status. Instead REG09 bit6 tracks input presence
+ * and REG05 bit4 tracks charging activity.
+ */
+#define SC76930_STATUS1_INPUT_PRESENT	BIT(6)
+#define SC76930_CONTROL1_CHARGING	BIT(4)
 #define BQ256XX_WDT_FAULT_MASK		BIT(7)
 #define BQ256XX_CHRG_FAULT_MASK		GENMASK(5, 4)
 #define BQ256XX_CHRG_FAULT_NORMAL	0
@@ -482,9 +490,30 @@ static int bq256xx_get_state(struct bq256xx_device *bq,
 	if (ret)
 		return ret;
 
-	state->vbus_stat = charger_status_0 & BQ256XX_VBUS_STAT_MASK;
-	state->chrg_stat = charger_status_0 & BQ256XX_CHRG_STAT_MASK;
-	state->online = charger_status_0 & BQ256XX_PG_STAT_MASK;
+	if (bq->chip_info->model_id == SC76930) {
+		unsigned int control_1;
+
+		ret = regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_1,
+				  &control_1);
+		if (ret)
+			return ret;
+
+		state->online = charger_status_1 &
+				SC76930_STATUS1_INPUT_PRESENT;
+		if (!state->online)
+			state->vbus_stat = BQ256XX_VBUS_STAT_NO_INPUT;
+		else
+			state->vbus_stat = BQ256XX_VBUS_STAT_USB_SDP;
+
+		if (control_1 & SC76930_CONTROL1_CHARGING)
+			state->chrg_stat = BQ256XX_CHRG_STAT_FAST_CHRGING;
+		else
+			state->chrg_stat = BQ256XX_CHRG_STAT_NOT_CHRGING;
+	} else {
+		state->vbus_stat = charger_status_0 & BQ256XX_VBUS_STAT_MASK;
+		state->chrg_stat = charger_status_0 & BQ256XX_CHRG_STAT_MASK;
+		state->online = charger_status_0 & BQ256XX_PG_STAT_MASK;
+	}
 
 	state->wdt_fault = charger_status_1 & BQ256XX_WDT_FAULT_MASK;
 	state->bat_fault = charger_status_1 & BQ256XX_BAT_FAULT_MASK;
