@@ -235,6 +235,18 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_ERR_DATA_REPORTING,
 
+	/* When this quirk is set, then writing the default link
+	 * policy during initialization is skipped. Some controllers
+	 * advertise the Write Default Link Policy command and the
+	 * relevant LMP features, but reject the synthesized policy
+	 * with Invalid HCI Command Parameters, which would abort
+	 * the whole initialization sequence.
+	 *
+	 * This quirk can be set before hci_register_dev is called or
+	 * during the hdev->setup vendor callback.
+	 */
+	HCI_QUIRK_BROKEN_LINK_POLICY,
+
 	/*
 	 * When this quirk is set, then the hci_suspend_notifier is not
 	 * registered. This is intended for devices which drop completely

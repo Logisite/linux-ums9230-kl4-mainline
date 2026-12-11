@@ -4327,6 +4327,9 @@ static int hci_setup_link_policy_sync(struct hci_dev *hdev)
 	struct hci_cp_write_def_link_policy cp;
 	u16 link_policy = 0;
 
+	if (hci_test_quirk(hdev, HCI_QUIRK_BROKEN_LINK_POLICY))
+		return 0;
+
 	if (!(hdev->commands[5] & 0x10))
 		return 0;
 

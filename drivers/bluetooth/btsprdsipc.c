@@ -194,6 +194,11 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
 	hdev->set_bdaddr = btsprdsipc_set_bdaddr;
 
 	hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+	/* Marlin3lite firmware rejects the synthesized default link
+	 * policy (0x000d: role switch + sniff + park) with Invalid
+	 * HCI Command Parameters, aborting initialization.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LINK_POLICY);
 
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
