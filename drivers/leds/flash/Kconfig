@@ -103,6 +103,19 @@ config LEDS_RT4505
 	  And it's commonly used to compensate the illuminance for the camera
 	  inside the mobile product like as phones or tablets.
 
+config LEDS_OCP81375
+	tristate "LED support for OCP81375 flashlight controller"
+	depends on I2C && OF
+	depends on V4L2_FLASH_LED_CLASS || !V4L2_FLASH_LED_CLASS
+	select REGMAP_I2C
+	help
+	  This option enables support for the OCP81375 flash LED
+	  controller. It provides torch and flash modes with
+	  programmable current for the camera flash LED.
+
+	  This driver can be built as a module, it will be called
+	  "leds-ocp81375".
+
 config LEDS_RT8515
 	tristate "LED support for Richtek RT8515 flash/torch LED"
 	depends on GPIOLIB

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/leds-ocp81375.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Orient-Chip OCP81375 Dual LED Flash Driver
+
+maintainers:
+  - KL4 Project
+
+description: |
+  The OCP81375 is a dual-channel synchronous boost flash LED driver.
+  This binding describes single-channel (LED1) use with torch and
+  flash modes. Torch current is programmable from 3.9mA to 499.2mA
+  and flash current from 15.63mA to 2A.
+
+properties:
+  compatible:
+    const: ocs,ocp81375
+
+  reg:
+    description: I2C slave address of the controller.
+    maxItems: 1
+
+  led:
+    type: object
+    $ref: common.yaml#
+    unevaluatedProperties: false
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/leds/common.h>
+
+    i2c {
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      led-controller@63 {
+        compatible = "ocs,ocp81375";
+        reg = <0x63>;
+
+        ocp81375_flash: led {
+          function = LED_FUNCTION_FLASH;
+          color = <LED_COLOR_ID_WHITE>;
+          led-max-microamp = <250000>;
+          flash-max-microamp = <1000000>;
+          flash-max-timeout-us = <640000>;
+        };
+      };
+    };
