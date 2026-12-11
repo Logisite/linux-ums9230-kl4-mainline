@@ -332,7 +332,10 @@ static int vl53l0x_probe(struct i2c_client *client)
 	if (ret != VL53L0X_MODEL_ID_VAL)
 		dev_info(&client->dev, "Unknown model id: 0x%x", ret);
 
-	data->vdd_supply = devm_regulator_get(&client->dev, "vdd");
+	/* Optional: KL4 powers the VL53L0 from an always-on rail that
+	 * the vendor DT does not model as a regulator supply.
+	 */
+	data->vdd_supply = devm_regulator_get_optional(&client->dev, "vdd");
 	if (IS_ERR(data->vdd_supply))
 		return dev_err_probe(&client->dev, PTR_ERR(data->vdd_supply),
 				     "Unable to get VDD regulator\n");
