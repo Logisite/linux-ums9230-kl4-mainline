@@ -1400,6 +1400,10 @@ static bool bq256xx_is_volatile_reg(struct device *dev, unsigned int reg)
 	switch (reg) {
 	case BQ256XX_INPUT_CURRENT_LIMIT:
 	case BQ256XX_CHARGER_CONTROL_0:
+	/* SC76930 REG05 bit4 reflects live charging state, so the
+	 * cached config value must never be served for it.
+	 */
+	case BQ256XX_CHARGER_CONTROL_1:
 	case BQ256XX_CHARGER_STATUS_0...BQ256XX_CHARGER_STATUS_2:
 		return true;
 	default:
