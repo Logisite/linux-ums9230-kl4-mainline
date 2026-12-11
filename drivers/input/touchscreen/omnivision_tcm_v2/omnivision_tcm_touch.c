@@ -1163,9 +1163,13 @@ static void touch_report(void)
 					y = (unsigned int)((unsigned long long)rx *
 						touch_hcd->input_params.max_y / (rows - 1));
 			}
+			/* Per-touch-event diagnostics: dev_dbg only.
+			 * As dev_info this flooded tty0 + journal at HZ/4
+			 * for the whole session (KL4, crcfix97).
+			 */
 			if (time_after(jiffies, tixel_log_jiffies + HZ / 4)) {
 				tixel_log_jiffies = jiffies;
-				LOGI(tcm_hcd->pdev->dev.parent,
+				LOGD(tcm_hcd->pdev->dev.parent,
 						"obj%u xy=%u,%u tx=%u rx=%u grid=%ux%u max=%ux%u use_tixels=%d swap=%d\n",
 						idx, object_data[idx].x_pos,
 						object_data[idx].y_pos,
