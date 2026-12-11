@@ -500,6 +500,7 @@ MODULE_DEVICE_TABLE(spi, ovt_tcm_id_table);
 
 static const struct of_device_id ovt_tcm_of_match_table[] = {
 	{ .compatible = "ovti,td4160b" },
+	{ .compatible = "ovti,td4160b-late" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ovt_tcm_of_match_table);
