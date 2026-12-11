@@ -254,16 +254,19 @@ static void vl53l0x_power_off(void *_data)
 
 	gpiod_set_value_cansleep(data->reset_gpio, 1);
 
-	regulator_disable(data->vdd_supply);
+	if (data->vdd_supply)
+		regulator_disable(data->vdd_supply);
 }
 
 static int vl53l0x_power_on(struct vl53l0x_data *data)
 {
 	int ret;
 
-	ret = regulator_enable(data->vdd_supply);
-	if (ret)
-		return ret;
+	if (data->vdd_supply) {
+		ret = regulator_enable(data->vdd_supply);
+		if (ret)
+			return ret;
+	}
 
 	gpiod_set_value_cansleep(data->reset_gpio, 0);
 
@@ -325,26 +328,28 @@ static int vl53l0x_probe(struct i2c_client *client)
 				     I2C_FUNC_SMBUS_BYTE_DATA))
 		return -EOPNOTSUPP;
 
-	ret = i2c_smbus_read_byte_data(data->client, VL_REG_IDENTIFICATION_MODEL_ID);
-	if (ret < 0)
-		return -EINVAL;
-
-	if (ret != VL53L0X_MODEL_ID_VAL)
-		dev_info(&client->dev, "Unknown model id: 0x%x", ret);
-
 	/* Optional: KL4 powers the VL53L0 from an always-on rail that
-	 * the vendor DT does not model as a regulator supply.
+	 * the vendor DT does not model as a regulator supply. Tolerate
+	 * ENODEV (no supply) by leaving vdd_supply NULL.
 	 */
 	data->vdd_supply = devm_regulator_get_optional(&client->dev, "vdd");
-	if (IS_ERR(data->vdd_supply))
-		return dev_err_probe(&client->dev, PTR_ERR(data->vdd_supply),
-				     "Unable to get VDD regulator\n");
+	if (IS_ERR(data->vdd_supply)) {
+		if (PTR_ERR(data->vdd_supply) != -ENODEV)
+			return dev_err_probe(&client->dev,
+					     PTR_ERR(data->vdd_supply),
+					     "Unable to get VDD regulator\n");
+		data->vdd_supply = NULL;
+	}
 
 	data->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(data->reset_gpio))
 		return dev_err_probe(&client->dev, PTR_ERR(data->reset_gpio),
 				     "Cannot get reset GPIO\n");
 
+	/* Power the chip before reading the model ID: on KL4 the
+	 * XSHUT pin is held asserted until we claim and deassert it,
+	 * so an ID read first only sees stale bus data (0xff).
+	 */
 	ret = vl53l0x_power_on(data);
 	if (ret)
 		return dev_err_probe(&client->dev, ret,
@@ -353,6 +358,14 @@ static int vl53l0x_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(&client->dev, vl53l0x_power_off, data);
 	if (ret)
 		return ret;
+
+	ret = i2c_smbus_read_byte_data(data->client, VL_REG_IDENTIFICATION_MODEL_ID);
+	if (ret < 0)
+		return dev_err_probe(&client->dev, ret,
+				     "Failed to read model ID\n");
+
+	if (ret != VL53L0X_MODEL_ID_VAL)
+		dev_info(&client->dev, "Unknown model id: 0x%x", ret);
 
 	indio_dev->name = "vl53l0x";
 	indio_dev->info = &vl53l0x_info;
