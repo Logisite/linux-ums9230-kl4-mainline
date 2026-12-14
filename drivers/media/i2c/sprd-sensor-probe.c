@@ -2,19 +2,30 @@
 /*
  * Temporary probe helper for Unisoc wrapper sensor nodes
  * (sprd,sensor-main / sprd,sensor-sub). Powers the sensor through
- * the vendor DT supplies/GPIOs/clocks, then explores: both reset
- * polarities, a powered I2C bus scan for ACKing addresses, and
- * candidate model-ID registers at the wrapper address, with
- * stale-read controls. Logs everything, then powers back down.
- * Remove once the real sensor chips are identified.
+ * the vendor DT supplies/GPIOs/clocks, reads candidate model-ID
+ * registers and dumps the devices found by v2, logs everything,
+ * then powers back down. Remove once the real sensor chips are
+ * identified and proper drivers land.
  *
- * v2 (crcfix108 prep): v1 read uniform stale values (main 0x7f,
- * sub 0xff) with reset released to logical 0 only. Typical
- * RESETB pins are active-low, so logical 0 may have held the
- * chips in reset. v2 tries both final reset states plus a
- * power-down cycle, scans 0x08-0x77 for ACKs (wrapper addr in
- * stock DTBO is a bus descriptor, real chip may sit elsewhere;
- * dtbo_0 sub reg=0x5a vs dtbo_10 reg=0x20), and logs clock rates.
+ * v2 findings (crcfix109 boot, 2026-12-14):
+ * - sprd i2c driver ACK detection is unreliable: a write-probe
+ *   to absent addr 0x77 returns success, so a bus scan "ACKs"
+ *   everywhere. The signal is read DATA vs the per-pass stale
+ *   buffer (passA 0x7e/0xff, passB/C 0x00), not the return code.
+ * - Real devices (identical data across all passes/separators):
+ *   main bus 0x0c reg8@0x00 = f2 30; main bus 0x50 reg8@0x00 =
+ *   53 50, reg16@0x0300 = c83e; sub bus 0x23 reg16@0x300a = 8007
+ *   ONLY with reset released-high (logical 1, passes A/C), absent
+ *   with reset=0 (pass B) => reset released-high is correct for
+ *   active-low RESETB parts. Clocks all correct rates.
+ * - Wrapper addr 0x20 never responded non-uniformly: main sensor
+ *   chip not yet found (powerdown polarity? wrong ID regs for
+ *   its model?). pm_domain_attach_by_id returned -EEXIST (-17).
+ *
+ * v3: targeted register dumps at the v2 devices (16-bit and
+ * 8-bit addressing + sequential read), scan-lite at classic
+ * sensor addresses with ID-reg reads, and a powerdown=1 pass
+ * (in case PWDN is active-low on the main sensor).
  */
 
 #include <linux/clk.h>
@@ -25,6 +36,7 @@
 #include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 struct sprd_probe {
 	struct i2c_client *client;
@@ -41,7 +53,6 @@ static const char *const sprd_probe_supplies[] = {
 	"vddio", "vddcama", "vddcamd", "vddcammot",
 };
 
-/* Repeated-start read: write reg addr (reglen bytes), read len bytes. */
 static int sprd_probe_raw_read(struct i2c_adapter *adap, u8 addr,
 			       const u8 *reg, int reglen,
 			       u8 *buf, int len)
@@ -78,70 +89,82 @@ static int sprd_probe_read_at(struct i2c_adapter *adap, u8 addr,
 	return sprd_probe_raw_read(adap, addr, r8, reglen, buf, len);
 }
 
-/* ACK-probe + ID-candidate reads at one address. */
-static void sprd_probe_addr(struct sprd_probe *p, u8 addr, const char *label)
+/* Log a hex line from a byte buffer. */
+static void sprd_probe_hex(struct sprd_probe *p, const char *label,
+			   u8 addr, const u8 *buf, int len)
+{
+	char tmp[96];
+	int i, off = 0;
+
+	for (i = 0; i < len; i++)
+		off += scnprintf(tmp + off, sizeof(tmp) - off, "%02x", buf[i]);
+	dev_info(&p->client->dev, "%s addr=0x%02x dump=%s\n", label, addr, tmp);
+}
+
+/* Targeted dump at one found device: 8-bit regs, 16-bit regs, sequential. */
+static void sprd_probe_dump(struct sprd_probe *p, u8 addr, const char *label)
 {
 	struct i2c_adapter *adap = p->client->adapter;
-	u8 reg = 0x00, b00[2] = {0}, b00b[2] = {0}, b300a[2] = {0};
-	u8 b0300[2] = {0}, b30[2] = {0};
-	struct i2c_msg m;
-	int ret, r00, r00b, r300a, r0300, r30;
+	u8 buf[32];
+	int ret, i;
 
-	m.addr = addr;
-	m.flags = 0;
-	m.len = 1;
-	m.buf = &reg;
-	ret = i2c_transfer(adap, &m, 1);
-	if (ret < 0)
-		return; /* NAK: nothing here */
-
-	r00 = sprd_probe_read_at(adap, addr, 0x00, false, b00, 2);
-	r00b = sprd_probe_read_at(adap, addr, 0x00, false, b00b, 2);
-	r300a = sprd_probe_read_at(adap, addr, 0x300a, true, b300a, 2);
-	r0300 = sprd_probe_read_at(adap, addr, 0x0300, true, b0300, 2);
-	r30 = sprd_probe_read_at(adap, addr, 0x30, false, b30, 2);
-	dev_info(&p->client->dev,
-		 "%s ACK addr=0x%02x reg00=%02x%02x/%02x%02x(reg00 ret %d/%d) reg16_300a=%02x%02x(ret %d) reg16_0300=%02x%02x(ret %d) reg30=%02x%02x(ret %d)\n",
-		 label, addr, b00[0], b00[1], b00b[0], b00b[1], r00, r00b,
-		 b300a[0], b300a[1], r300a, b0300[0], b0300[1], r0300,
-		 b30[0], b30[1], r30);
-}
-
-/* Stale-buffer control: read at a (presumably) absent address. */
-static void sprd_probe_stale_control(struct sprd_probe *p, const char *label)
-{
-	u8 buf[2] = {0};
-	struct i2c_adapter *adap = p->client->adapter;
-	int ret = sprd_probe_read_at(adap, 0x77, 0x00, false, buf, 2);
-
-	dev_info(&p->client->dev,
-		 "%s STALE-CONTROL absent-addr 0x77 ret=%d val=%02x%02x\n",
-		 label, ret, buf[0], buf[1]);
-}
-
-static void sprd_probe_scan(struct sprd_probe *p, const char *label)
-{
-	int addr;
-
-	dev_info(&p->client->dev, "%s powered bus scan 0x08-0x77\n", label);
-	for (addr = 0x08; addr <= 0x77; addr++)
-		sprd_probe_addr(p, addr, label);
-}
-
-static void sprd_probe_idreads(struct sprd_probe *p, const char *label)
-{
-	struct i2c_client *client = p->client;
-	u8 regs_to_read[] = { 0x00, 0x01, 0x02, 0x03, 0xf0, 0xf1, 0xf2,
-			      0x30, 0x31 };
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(regs_to_read); i++) {
-		int v = i2c_smbus_read_byte_data(client, regs_to_read[i]);
-
-		dev_info(&client->dev, "%s reg 0x%02x ret_val=%d (0x%02x)\n",
-			 label, regs_to_read[i], v, v < 0 ? 0 : v);
+	/* 8-bit addressing: regs 0x00-0x0f, one byte each */
+	for (i = 0; i < 16; i++) {
+		ret = sprd_probe_read_at(adap, addr, i, false, buf, 1);
+		dev_info(&p->client->dev, "%s addr=0x%02x reg8 0x%02x ret=%d val=0x%02x\n",
+			 label, addr, i, ret, buf[0]);
 	}
+	/* 8-bit addressing: regs 0xf0-0xff (GC-style ID area) */
+	for (i = 0xf0; i <= 0xff; i++) {
+		ret = sprd_probe_read_at(adap, addr, i, false, buf, 1);
+		dev_info(&p->client->dev, "%s addr=0x%02x reg8 0x%02x ret=%d val=0x%02x\n",
+			 label, addr, i, ret, buf[0]);
+	}
+	/* 16-bit addressing: 0x3000-0x300f + 0x0000 (OV/IMX-style) */
+	for (i = 0x3000; i <= 0x300f; i++) {
+		ret = sprd_probe_read_at(adap, addr, i, true, buf, 2);
+		dev_info(&p->client->dev, "%s addr=0x%02x reg16 0x%04x ret=%d val=%02x%02x\n",
+			 label, addr, i, ret, buf[0], buf[1]);
+	}
+	ret = sprd_probe_read_at(adap, addr, 0x0000, true, buf, 2);
+	dev_info(&p->client->dev, "%s addr=0x%02x reg16 0x0000 ret=%d val=%02x%02x\n",
+		 label, addr, ret, buf[0], buf[1]);
+	/* Sequential auto-inc test: reg8 0x00, read 16 bytes */
+	memset(buf, 0, sizeof(buf));
+	ret = sprd_probe_read_at(adap, addr, 0x00, false, buf, 16);
+	dev_info(&p->client->dev, "%s addr=0x%02x seq16-from-reg8-00 ret=%d\n",
+		 label, addr, ret);
+	sprd_probe_hex(p, label, addr, buf, 16);
+	/* Sequential from 16-bit 0x3000 */
+	memset(buf, 0, sizeof(buf));
+	ret = sprd_probe_read_at(adap, addr, 0x3000, true, buf, 16);
+	dev_info(&p->client->dev, "%s addr=0x%02x seq16-from-reg16-3000 ret=%d\n",
+		 label, addr, ret);
+	sprd_probe_hex(p, label, addr, buf, 16);
 }
+
+/* Lightweight check at a classic sensor address: 3 ID-style reads. */
+static void sprd_probe_lite(struct sprd_probe *p, u8 addr, const char *label)
+{
+	struct i2c_adapter *adap = p->client->adapter;
+	u8 b[2] = {0};
+	int r1, r2, r3;
+
+	r1 = sprd_probe_read_at(adap, addr, 0xf0, false, b, 2);
+	dev_info(&p->client->dev, "%s addr=0x%02x reg8_f0=%02x%02x(ret %d)",
+		 label, addr, b[0], b[1], r1);
+	memset(b, 0, sizeof(b));
+	r2 = sprd_probe_read_at(adap, addr, 0x300a, true, b, 2);
+	dev_info(&p->client->dev, " reg16_300a=%02x%02x(ret %d)", b[0], b[1], r2);
+	memset(b, 0, sizeof(b));
+	r3 = sprd_probe_read_at(adap, addr, 0x00, false, b, 2);
+	dev_info(&p->client->dev, " reg8_00=%02x%02x(ret %d)\n", b[0], b[1], r3);
+}
+
+static const u8 sprd_probe_lite_addrs[] = {
+	0x10, 0x1a, 0x20, 0x21, 0x30, 0x31, 0x34, 0x36, 0x37, 0x3d,
+	0x44, 0x5a, 0x6e,
+};
 
 static void sprd_probe_power_down(struct sprd_probe *p)
 {
@@ -169,12 +192,14 @@ static int sprd_probe_probe(struct i2c_client *client)
 {
 	struct sprd_probe *p;
 	int ret, i;
+	bool is_main;
 
 	p = devm_kzalloc(&client->dev, sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
 	p->client = client;
 	i2c_set_clientdata(client, p);
+	is_main = (client->adapter->nr == 0);
 
 	for (i = 0; i < ARRAY_SIZE(sprd_probe_supplies); i++) {
 		p->regs[i] = devm_regulator_get_optional(&client->dev,
@@ -209,16 +234,11 @@ static int sprd_probe_probe(struct i2c_client *client)
 	if (IS_ERR(p->pd_dev)) {
 		if (PTR_ERR(p->pd_dev) != -ENODEV)
 			dev_warn(&client->dev,
-				 "pm_domain_attach ret=%ld (continuing; clock providers carry mm domain)\n",
+				 "pm_domain_attach ret=%ld (continuing)\n",
 				 PTR_ERR(p->pd_dev));
 		p->pd_dev = NULL;
-	} else {
-		dev_info(&client->dev, "power domain attached\n");
 	}
 
-	/* Vendor order: rails on, powerdown off, reset asserted,
-	 * clocks on, then reset-state passes below.
-	 */
 	for (i = 0; i < ARRAY_SIZE(p->regs); i++) {
 		if (!p->regs[i])
 			continue;
@@ -239,49 +259,40 @@ static int sprd_probe_probe(struct i2c_client *client)
 		goto err_power;
 	}
 	p->clks_on = true;
-	for (i = 0; i < p->nclks; i++)
-		dev_info(&client->dev, "clk[%d] rate=%lu\n", i,
-			 clk_get_rate(p->clks[i].clk));
 	usleep_range(2000, 3000);
 
-	/* Pass A: reset released to logical 1 (physical high;
-	 * released state for active-low RESETB parts).
-	 */
+	/* Pass A (proven state): reset released-high, dumps at v2 devices */
 	if (p->reset)
 		gpiod_set_value_cansleep(p->reset, 1);
 	msleep(10);
-	dev_info(&client->dev, "v2 passA reset=1\n");
-	sprd_probe_stale_control(p, "passA");
-	sprd_probe_idreads(p, "passA");
-	sprd_probe_scan(p, "passA");
+	dev_info(&client->dev, "v3 passA reset=1 pd=0 dumps+lite\n");
+	if (is_main) {
+		sprd_probe_dump(p, 0x0c, "passA");
+		sprd_probe_dump(p, 0x50, "passA");
+		sprd_probe_dump(p, 0x10, "passA");
+	} else {
+		sprd_probe_dump(p, 0x23, "passA");
+	}
+	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
+		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passA");
 
-	/* Pass B: reset to logical 0 (v1 behaviour, kept as control).
-	 */
-	if (p->reset)
-		gpiod_set_value_cansleep(p->reset, 0);
-	msleep(10);
-	dev_info(&client->dev, "v2 passB reset=0\n");
-	sprd_probe_stale_control(p, "passB");
-	sprd_probe_idreads(p, "passB");
-	sprd_probe_scan(p, "passB");
-
-	/* Pass C: power-down cycle, reset pulse ending released-high.
-	 */
+	/* Pass D: powerdown logical 1 (tests active-low PWDN) + reset=1 */
 	if (p->powerdown)
 		gpiod_set_value_cansleep(p->powerdown, 1);
-	msleep(5);
-	if (p->powerdown)
-		gpiod_set_value_cansleep(p->powerdown, 0);
-	if (p->reset)
-		gpiod_set_value_cansleep(p->reset, 0);
-	msleep(5);
 	if (p->reset)
 		gpiod_set_value_cansleep(p->reset, 1);
 	msleep(10);
-	dev_info(&client->dev, "v2 passC pd-cycle reset=1\n");
-	sprd_probe_stale_control(p, "passC");
-	sprd_probe_idreads(p, "passC");
-	sprd_probe_scan(p, "passC");
+	dev_info(&client->dev, "v3 passD reset=1 pd=1 lite+dumps\n");
+	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
+		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passD");
+	if (is_main) {
+		sprd_probe_dump(p, 0x0c, "passD");
+		sprd_probe_dump(p, 0x50, "passD");
+	} else {
+		sprd_probe_dump(p, 0x23, "passD");
+	}
+	if (p->powerdown)
+		gpiod_set_value_cansleep(p->powerdown, 0);
 
 	sprd_probe_power_down(p);
 	return 0;
@@ -324,5 +335,5 @@ static struct i2c_driver sprd_probe_driver = {
 module_i2c_driver(sprd_probe_driver);
 
 MODULE_AUTHOR("KL4 Project");
-MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v2");
+MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v3");
 MODULE_LICENSE("GPL");
