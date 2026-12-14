@@ -143,6 +143,27 @@ static void sprd_probe_dump(struct sprd_probe *p, u8 addr, const char *label)
 	sprd_probe_hex(p, label, addr, buf, 16);
 }
 
+/* Long sequential dump in 32B chunks from a start register. */
+static void sprd_probe_seqdump(struct sprd_probe *p, u8 addr, u16 start,
+			       bool reg16, int total, const char *label)
+{
+	struct i2c_adapter *adap = p->client->adapter;
+	u8 buf[32];
+	int off, ret;
+
+	for (off = 0; off < total; off += 32) {
+		int chunk = min(32, total - off);
+
+		memset(buf, 0, sizeof(buf));
+		ret = sprd_probe_read_at(adap, addr, start + off, reg16,
+					 buf, chunk);
+		dev_info(&p->client->dev,
+			 "%s addr=0x%02x seqdump_start=0x%04x_off=%d ret=%d\n",
+			 label, addr, start, off, ret);
+		sprd_probe_hex(p, label, addr, buf, chunk);
+	}
+}
+
 /* Lightweight check at a classic sensor address: 3 ID-style reads. */
 static void sprd_probe_lite(struct sprd_probe *p, u8 addr, const char *label)
 {
@@ -259,19 +280,32 @@ static int sprd_probe_probe(struct i2c_client *client)
 		goto err_power;
 	}
 	p->clks_on = true;
+	for (i = 0; i < ARRAY_SIZE(p->regs); i++) {
+		if (p->regs[i])
+			dev_info(&client->dev, "rail[%d] voltage=%d uV\n", i,
+				 regulator_get_voltage(p->regs[i]));
+	}
 	usleep_range(2000, 3000);
 
-	/* Pass A (proven state): reset released-high, dumps at v2 devices */
+	/* Pass A (proven state): reset released-high, dumps at v2 devices.
+	 * v4: 50ms settle (some sensors need longer after RESETB), long
+	 * sequential dumps (EEPROM may name the sensor), 0x20 seq check.
+	 */
 	if (p->reset)
 		gpiod_set_value_cansleep(p->reset, 1);
-	msleep(10);
-	dev_info(&client->dev, "v3 passA reset=1 pd=0 dumps+lite\n");
+	msleep(50);
+	dev_info(&client->dev, "v4 passA reset=1 pd=0 dumps+lite+seqdump\n");
 	if (is_main) {
 		sprd_probe_dump(p, 0x0c, "passA");
 		sprd_probe_dump(p, 0x50, "passA");
-		sprd_probe_dump(p, 0x10, "passA");
+		sprd_probe_seqdump(p, 0x50, 0x00, false, 128, "passA");
+		sprd_probe_seqdump(p, 0x0c, 0x00, false, 32, "passA");
+		sprd_probe_seqdump(p, 0x20, 0x3000, true, 32, "passA");
 	} else {
 		sprd_probe_dump(p, 0x23, "passA");
+		sprd_probe_seqdump(p, 0x23, 0x3000, true, 128, "passA");
+		sprd_probe_seqdump(p, 0x23, 0x00, false, 64, "passA");
+		sprd_probe_seqdump(p, 0x20, 0x3000, true, 32, "passA");
 	}
 	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
 		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passA");
@@ -335,5 +369,5 @@ static struct i2c_driver sprd_probe_driver = {
 module_i2c_driver(sprd_probe_driver);
 
 MODULE_AUTHOR("KL4 Project");
-MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v3");
+MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v4");
 MODULE_LICENSE("GPL");
