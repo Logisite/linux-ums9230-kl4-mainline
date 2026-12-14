@@ -290,44 +290,55 @@ static int sprd_probe_probe(struct i2c_client *client)
 	}
 	usleep_range(2000, 3000);
 
-	/* Pass A (proven state): reset released-high, dumps at v2 devices.
-	 * v4: 50ms settle (some sensors need longer after RESETB), long
-	 * sequential dumps (EEPROM may name the sensor), 0x20 seq check.
+	/* v6 (from /odm/etc/sensor_config.xml KL4 candidates):
+	 * BACK slot0: gc13a0 / s5k3l6 / ov13b10 (EEPROM 0xa0=7bit 0x50)
+	 * FRONT slot1: gc08a8 (OTP 0x24) / hi846_ff (OTP 0x46=7bit 0x23)
+	 *              / ov08d10 (OTP 0xa0)
+	 * Targeted ID reads with each candidate's correct regs/addrs,
+	 * FIRST after a 200ms settle (v3 lite ran after dumps and its
+	 * readings were FIFO-residue masked). One retry after +100ms
+	 * for slow sensor startup. Minimal by design (journal 176/181).
 	 */
 	if (p->reset)
 		gpiod_set_value_cansleep(p->reset, 1);
-	msleep(50);
-	dev_info(&client->dev, "v4 passA reset=1 pd=0 dumps+lite+seqdump\n");
-	if (is_main) {
-		sprd_probe_dump(p, 0x0c, "passA");
-		sprd_probe_dump(p, 0x50, "passA");
-		sprd_probe_seqdump(p, 0x50, 0x00, false, 128, "passA");
-		sprd_probe_seqdump(p, 0x0c, 0x00, false, 32, "passA");
-	} else {
-		sprd_probe_dump(p, 0x23, "passA");
-		sprd_probe_seqdump(p, 0x23, 0x3000, true, 128, "passA");
-		sprd_probe_seqdump(p, 0x23, 0x00, false, 64, "passA");
-	}
-	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
-		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passA");
+	msleep(200);
+	{
+		struct i2c_adapter *adap = client->adapter;
+		u8 b[4];
+		int t, r;
 
-	/* Pass D: powerdown logical 1 (tests active-low PWDN) + reset=1 */
-	if (p->powerdown)
-		gpiod_set_value_cansleep(p->powerdown, 1);
-	if (p->reset)
-		gpiod_set_value_cansleep(p->reset, 1);
-	msleep(10);
-	dev_info(&client->dev, "v3 passD reset=1 pd=1 lite+dumps\n");
-	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
-		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passD");
-	if (is_main) {
-		sprd_probe_dump(p, 0x0c, "passD");
-		sprd_probe_dump(p, 0x50, "passD");
-	} else {
-		sprd_probe_dump(p, 0x23, "passD");
+		for (t = 0; t < 2; t++) {
+			char lbl[16];
+
+			scnprintf(lbl, sizeof(lbl), "v6try%d", t + 1);
+			if (is_main) {
+				r = sprd_probe_read_at(adap, 0x36, 0x300a, true, b, 3);
+				dev_info(&client->dev, "%s OV13B10? addr36 reg16_300a len3 ret=%d val=%02x%02x%02x (expect 560d42)\n", lbl, r, b[0], b[1], b[2]);
+				r = sprd_probe_read_at(adap, 0x37, 0x300a, true, b, 3);
+				dev_info(&client->dev, "%s OV13B10? addr37 reg16_300a len3 ret=%d val=%02x%02x%02x\n", lbl, r, b[0], b[1], b[2]);
+				r = sprd_probe_read_at(adap, 0x36, 0x0000, true, b, 2);
+				dev_info(&client->dev, "%s S5K? addr36 reg16_0000 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x20, 0xf0, false, b, 2);
+				dev_info(&client->dev, "%s GC? addr20 reg8_f0 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x21, 0xf0, false, b, 2);
+				dev_info(&client->dev, "%s GC? addr21 reg8_f0 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x30, 0xf0, false, b, 2);
+				dev_info(&client->dev, "%s GC? addr30 reg8_f0 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x20, 0x00, false, b, 2);
+				dev_info(&client->dev, "%s GC? addr20 reg8_00 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+			} else {
+				r = sprd_probe_read_at(adap, 0x20, 0x0f16, true, b, 2);
+				dev_info(&client->dev, "%s HI846? addr20 reg16_0f16 len2 ret=%d val=%02x%02x (expect 4608)\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x20, 0x03f0, true, b, 2);
+				dev_info(&client->dev, "%s GC08? addr20 reg16_03f0 len2 ret=%d val=%02x%02x\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x20, 0x00, false, b, 2);
+				dev_info(&client->dev, "%s OV08D10? addr20 reg8_00 len2 ret=%d val=%02x%02x (expect 5608)\n", lbl, r, b[0], b[1]);
+				r = sprd_probe_read_at(adap, 0x36, 0x300a, true, b, 3);
+				dev_info(&client->dev, "%s OV? addr36 reg16_300a len3 ret=%d val=%02x%02x%02x\n", lbl, r, b[0], b[1], b[2]);
+			}
+			msleep(100);
+		}
 	}
-	if (p->powerdown)
-		gpiod_set_value_cansleep(p->powerdown, 0);
 
 	sprd_probe_power_down(p);
 	return 0;
@@ -370,5 +381,5 @@ static struct i2c_driver sprd_probe_driver = {
 module_i2c_driver(sprd_probe_driver);
 
 MODULE_AUTHOR("KL4 Project");
-MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v5");
+MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v6 (KL4 candidate ID reads)");
 MODULE_LICENSE("GPL");
