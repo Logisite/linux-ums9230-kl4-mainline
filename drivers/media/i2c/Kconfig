@@ -1815,6 +1815,18 @@ config VIDEO_MAX96717
 	  To compile this driver as a module, choose M here: the
 	  module will be called max96717.
 
+config VIDEO_SPRD_SENSOR_PROBE
+	tristate "Unisoc wrapper sensor ID probe helper (temporary)"
+	depends on I2C && VIDEO_DEV
+	help
+	  Temporary bring-up helper: binds to sprd,sensor-main/sub
+	  wrapper nodes, powers the sensor in vendor order, reads
+	  candidate model-ID registers, then powers down. Remove
+	  once real sensor drivers land.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called sprd-sensor-probe.
+
 endmenu
 
 endif # VIDEO_DEV
