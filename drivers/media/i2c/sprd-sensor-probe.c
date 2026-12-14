@@ -143,16 +143,19 @@ static void sprd_probe_dump(struct sprd_probe *p, u8 addr, const char *label)
 	sprd_probe_hex(p, label, addr, buf, 16);
 }
 
-/* Long sequential dump in 32B chunks from a start register. */
+/* Long sequential dump in 16B chunks from a start register.
+ * 32B reads timed out (-110) at 0x20 on this controller and are
+ * implicated in boot flakes; 16B is the v3-proven safe size.
+ */
 static void sprd_probe_seqdump(struct sprd_probe *p, u8 addr, u16 start,
 			       bool reg16, int total, const char *label)
 {
 	struct i2c_adapter *adap = p->client->adapter;
-	u8 buf[32];
+	u8 buf[16];
 	int off, ret;
 
-	for (off = 0; off < total; off += 32) {
-		int chunk = min(32, total - off);
+	for (off = 0; off < total; off += 16) {
+		int chunk = min(16, total - off);
 
 		memset(buf, 0, sizeof(buf));
 		ret = sprd_probe_read_at(adap, addr, start + off, reg16,
@@ -300,12 +303,10 @@ static int sprd_probe_probe(struct i2c_client *client)
 		sprd_probe_dump(p, 0x50, "passA");
 		sprd_probe_seqdump(p, 0x50, 0x00, false, 128, "passA");
 		sprd_probe_seqdump(p, 0x0c, 0x00, false, 32, "passA");
-		sprd_probe_seqdump(p, 0x20, 0x3000, true, 32, "passA");
 	} else {
 		sprd_probe_dump(p, 0x23, "passA");
 		sprd_probe_seqdump(p, 0x23, 0x3000, true, 128, "passA");
 		sprd_probe_seqdump(p, 0x23, 0x00, false, 64, "passA");
-		sprd_probe_seqdump(p, 0x20, 0x3000, true, 32, "passA");
 	}
 	for (i = 0; i < ARRAY_SIZE(sprd_probe_lite_addrs); i++)
 		sprd_probe_lite(p, sprd_probe_lite_addrs[i], "passA");
@@ -369,5 +370,5 @@ static struct i2c_driver sprd_probe_driver = {
 module_i2c_driver(sprd_probe_driver);
 
 MODULE_AUTHOR("KL4 Project");
-MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v4");
+MODULE_DESCRIPTION("Temporary Unisoc sensor ID probe helper v5");
 MODULE_LICENSE("GPL");
