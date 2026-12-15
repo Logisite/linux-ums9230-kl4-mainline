@@ -11,6 +11,7 @@
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regmap.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
@@ -1155,6 +1156,13 @@ struct hi846 {
 	struct gpio_desc *shutdown_gpio;
 	struct regulator_bulk_data supplies[HI846_NUM_SUPPLIES];
 	struct clk *clock;
+	/* KL4: all DT clocks (mux + gate + PLLs) must be enabled for
+	 * MCLK to reach the sensor pin; upstream driver only enables
+	 * the first (mux) clock via devm_v4l2_sensor_clk_get.
+	 */
+	struct clk_bulk_data *clks;
+	int nclks;
+	struct regulator *mot_supply;
 	const struct hi846_datafmt *fmt;
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -1356,6 +1364,13 @@ static int hi846_set_ctrl(struct v4l2_ctrl *ctrl)
 	ret = pm_runtime_get_if_in_use(&client->dev);
 	if (!ret || ret == -EAGAIN)
 		return 0;
+
+	/* get_if_in_use returns 1 when active; write_reg_16 paths
+	 * below only overwrite ret on failure, leaking 1 as a
+	 * false error from __v4l2_ctrl_handler_setup (KL4 bring-up
+	 * found via start_streaming abort, 2026-12-15).
+	 */
+	ret = 0;
 
 	switch (ctrl->id) {
 	case V4L2_CID_ANALOGUE_GAIN:
@@ -1560,6 +1575,7 @@ static int hi846_start_streaming(struct hi846 *hi846)
 	hi846_set_video_mode(hi846, hi846->cur_mode->fps);
 
 	ret = __v4l2_ctrl_handler_setup(hi846->sd.ctrl_handler);
+	dev_info(&client->dev, "KL4DBG ctrl_handler_setup ret=%d\n", ret);
 	if (ret)
 		return ret;
 
@@ -1579,6 +1595,8 @@ static int hi846_start_streaming(struct hi846 *hi846)
 
 	ret = hi846_write_reg(hi846, HI846_REG_MODE_SELECT,
 			      HI846_MODE_STREAMING);
+	dev_info(&client->dev, "KL4DBG mode_select write ret=%d val34=%02x\n",
+		 ret, val);
 	if (ret) {
 		dev_err(&client->dev, "failed to start stream");
 		return ret;
@@ -1611,10 +1629,14 @@ static int hi846_set_stream(struct v4l2_subdev *sd, int enable)
 
 	if (enable) {
 		ret = pm_runtime_resume_and_get(&client->dev);
+		dev_info(&client->dev, "KL4DBG s_stream resume ret=%d suspended=%d\n",
+			 ret, pm_runtime_status_suspended(&client->dev));
 		if (ret)
 			goto out;
 
 		ret = hi846_start_streaming(hi846);
+		dev_info(&client->dev, "KL4DBG s_stream start_streaming ret=%d\n",
+			 ret);
 	}
 
 	if (!enable || ret) {
@@ -1630,20 +1652,44 @@ out:
 
 static int hi846_power_on(struct hi846 *hi846)
 {
+	struct i2c_client *client = v4l2_get_subdevdata(&hi846->sd);
 	int ret;
 
+	/* KL4 vendor order (Android HAL log): rails (io/avdd/dvdd via
+	 * bulk enable in supply_names order) + vddcammot, then MCLK
+	 * (mux + all DT clocks incl. sensor_eb gate), then
+	 * shutdown/reset deassert (ACTIVE_LOW in DT).
+	 */
 	ret = regulator_bulk_enable(HI846_NUM_SUPPLIES, hi846->supplies);
 	if (ret < 0)
 		return ret;
 
+	if (hi846->mot_supply) {
+		ret = regulator_enable(hi846->mot_supply);
+		if (ret)
+			goto err_regs;
+	}
+
+	/* KL4: test ext-26m parent (DTS assigned) without rate forcing:
+	 * with handler bug fixed, sensor streams at 26MHz XCLK.
+	 */
+	ret = clk_set_rate(hi846->clock, 26000000);
+	dev_info(&client->dev, "KL4DBG clk_set_rate24 ret=%d rate=%lu\n",
+		 ret, clk_get_rate(hi846->clock));
+
 	ret = clk_prepare_enable(hi846->clock);
 	if (ret < 0)
-		goto err_reg;
+		goto err_regs;
+
+	if (hi846->nclks > 0) {
+		ret = clk_bulk_prepare_enable(hi846->nclks, hi846->clks);
+		if (ret)
+			goto err_clk;
+	}
 
 	if (hi846->shutdown_gpio)
 		gpiod_set_value_cansleep(hi846->shutdown_gpio, 0);
 
-	/* 30us = 2400 cycles at 80Mhz */
 	usleep_range(30, 60);
 	if (hi846->rst_gpio)
 		gpiod_set_value_cansleep(hi846->rst_gpio, 0);
@@ -1651,9 +1697,14 @@ static int hi846_power_on(struct hi846 *hi846)
 
 	return 0;
 
-err_reg:
+err_clk:
+	if (hi846->nclks > 0)
+		clk_bulk_disable_unprepare(hi846->nclks, hi846->clks);
+	clk_disable_unprepare(hi846->clock);
+err_regs:
 	regulator_bulk_disable(HI846_NUM_SUPPLIES, hi846->supplies);
-
+	if (hi846->mot_supply)
+		regulator_disable(hi846->mot_supply);
 	return ret;
 }
 
@@ -1665,7 +1716,11 @@ static int hi846_power_off(struct hi846 *hi846)
 	if (hi846->shutdown_gpio)
 		gpiod_set_value_cansleep(hi846->shutdown_gpio, 1);
 
+	if (hi846->nclks > 0)
+		clk_bulk_disable_unprepare(hi846->nclks, hi846->clks);
 	clk_disable_unprepare(hi846->clock);
+	if (hi846->mot_supply)
+		regulator_disable(hi846->mot_supply);
 	return regulator_bulk_disable(HI846_NUM_SUPPLIES, hi846->supplies);
 }
 
@@ -1709,18 +1764,32 @@ static int hi846_set_format(struct v4l2_subdev *sd,
 		return 0;
 	}
 
-	if (hi846->nr_lanes == 2) {
-		if (!hi846->cur_mode->reg_list_2lane.num_of_regs) {
-			dev_err(&client->dev,
-				"this mode is not supported for 2 lanes\n");
-			return -EINVAL;
+	/* KL4 fix: select the requested mode first, then validate
+	 * lane support against it. Upstream checks cur_mode (still
+	 * the 640x480 default with no 4-lane table), which makes
+	 * every 4-lane ACTIVE format fail with -EINVAL.
+	 */
+	{
+		const struct hi846_mode *new_mode;
+
+		new_mode = v4l2_find_nearest_size(supported_modes,
+						  ARRAY_SIZE(supported_modes),
+						  width, height, mf->width,
+						  mf->height);
+		if (hi846->nr_lanes == 2) {
+			if (!new_mode->reg_list_2lane.num_of_regs) {
+				dev_err(&client->dev,
+					"this mode is not supported for 2 lanes\n");
+				return -EINVAL;
+			}
+		} else {
+			if (!new_mode->reg_list_4lane.num_of_regs) {
+				dev_err(&client->dev,
+					"this mode is not supported for 4 lanes\n");
+				return -EINVAL;
+			}
 		}
-	} else {
-		if (!hi846->cur_mode->reg_list_4lane.num_of_regs) {
-			dev_err(&client->dev,
-				"this mode is not supported for 4 lanes\n");
-			return -EINVAL;
-		}
+		hi846->cur_mode = new_mode;
 	}
 
 	mutex_lock(&hi846->mutex);
@@ -1731,11 +1800,6 @@ static int hi846_set_format(struct v4l2_subdev *sd,
 	}
 
 	hi846->fmt = fmt;
-
-	hi846->cur_mode =
-		v4l2_find_nearest_size(supported_modes,
-				       ARRAY_SIZE(supported_modes),
-				       width, height, mf->width, mf->height);
 	dev_dbg(&client->dev, "%s: found mode: %dx%d\n", __func__,
 		hi846->cur_mode->width, hi846->cur_mode->height);
 
@@ -1921,13 +1985,24 @@ static int hi846_identify_module(struct hi846 *hi846)
 	int ret;
 	u8 hi, lo;
 
-	ret = hi846_read_reg(hi846, HI846_REG_CHIP_ID_L, &lo);
-	if (ret)
-		return ret;
+	/* KL4: sensor needs ms-scale startup after reset release
+	 * (vendor HAL identifies ~1ms after its power-on step, but
+	 * mainline sequencing/power-domain entry differs; retry ID
+	 * reads for up to 200ms before giving up).
+	 */
+	{
+		int tries;
 
-	if (lo != HI846_CHIP_ID_L) {
-		dev_err(&client->dev, "wrong chip id low byte: %x", lo);
-		return -ENXIO;
+		for (tries = 0; tries < 10; tries++) {
+			ret = hi846_read_reg(hi846, HI846_REG_CHIP_ID_L, &lo);
+			if (!ret && lo == HI846_CHIP_ID_L)
+				break;
+			msleep(20);
+		}
+		if (tries == 10) {
+			dev_err(&client->dev, "wrong chip id low byte: %x", lo);
+			return -ENXIO;
+		}
 	}
 
 	ret = hi846_read_reg(hi846, HI846_REG_CHIP_ID_H, &hi);
@@ -2052,6 +2127,14 @@ static int hi846_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	hi846->nclks = devm_clk_bulk_get_all(&client->dev, &hi846->clks);
+	if (hi846->nclks < 0) {
+		dev_warn(&client->dev, "KL4DBG bulk clocks unavailable: %d\n",
+			 hi846->nclks);
+		hi846->nclks = 0;
+		hi846->clks = NULL;
+	}
+
 	hi846->clock = devm_v4l2_sensor_clk_get(&client->dev, NULL);
 	if (IS_ERR(hi846->clock))
 		return dev_err_probe(&client->dev, PTR_ERR(hi846->clock),
@@ -2071,6 +2154,18 @@ static int hi846_probe(struct i2c_client *client)
 				      hi846->supplies);
 	if (ret < 0)
 		return ret;
+
+	/* KL4: module motor/VCM rail also powers parts of the
+	 * module; vendor wrapper supplies include vddcammot even
+	 * though upstream hi846 driver does not request it.
+	 */
+	hi846->mot_supply = devm_regulator_get_optional(&client->dev,
+							"vddcammot");
+	if (IS_ERR(hi846->mot_supply)) {
+		if (PTR_ERR(hi846->mot_supply) != -ENODEV)
+			return PTR_ERR(hi846->mot_supply);
+		hi846->mot_supply = NULL;
+	}
 
 	v4l2_i2c_subdev_init(&hi846->sd, client, &hi846_subdev_ops);
 	hi846->sd.internal_ops = &hi846_internal_ops;

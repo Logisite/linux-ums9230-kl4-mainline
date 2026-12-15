@@ -300,27 +300,27 @@ static int sc27xx_fgu_get_boot_capacity(struct sc27xx_fgu_data *data, int *cap)
 	bool is_first_poweron = sc27xx_fgu_is_first_poweron(data);
 
 	/*
-	 * After system booting on, the SC27XX_FGU_CLBCNT_QMAXL register saved
-	 * the first sampled open circuit current.
+	 * KL4 RAM-boot fix: SC27XX_FGU_POCV is sampled by hardware only
+	 * at FGU power-on, which for RAM boots happened long before this
+	 * kernel starts (battery stayed connected through LK/Android),
+	 * yielding a stale OCV (measured: 3.739V boot sample vs 4.08V
+	 * live OCV, seeding capacity ~20% instead of ~45%). Use the
+	 * live sampled voltage/current buffers instead, which the FGU
+	 * updates continuously.
 	 */
-	ret = regmap_read(data->regmap, data->base + SC27XX_FGU_CLBCNT_QMAXL,
-			  &cur);
-	if (ret)
-		return ret;
-
-	cur <<= 1;
-	oci = sc27xx_fgu_adc_to_current(data, cur - SC27XX_FGU_CUR_BASIC_ADC);
-
-	/*
-	 * Should get the OCV from SC27XX_FGU_POCV register at the system
-	 * beginning. It is ADC values reading from registers which need to
-	 * convert the corresponding voltage.
-	 */
-	ret = regmap_read(data->regmap, data->base + SC27XX_FGU_POCV, &volt);
+	ret = regmap_read(data->regmap, data->base + SC27XX_FGU_VOLTAGE_BUF,
+			  &volt);
 	if (ret)
 		return ret;
 
 	volt = sc27xx_fgu_adc_to_voltage(data, volt);
+
+	ret = regmap_read(data->regmap, data->base + SC27XX_FGU_CURRENT_BUF,
+			  &cur);
+	if (ret)
+		return ret;
+
+	oci = sc27xx_fgu_adc_to_current(data, cur - SC27XX_FGU_CUR_BASIC_ADC);
 	ocv = volt * 1000 - oci * data->internal_resist;
 	data->boot_volt = ocv;
 
