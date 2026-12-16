@@ -202,6 +202,12 @@ void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
 	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
 	if (sta->valid) {
 		r = &sta->r[tid];
+		/* A renegotiation (common with this AP) must not drop
+		 * buffered frames: deliver what is queued in sequence
+		 * order first, then reset for the new window.
+		 */
+		if (r->buf)
+			reorder_buf_advance(r, r->win_size, true);
 		kfree(r->buf);
 
 		/* The firmware provides a starting sequence number in

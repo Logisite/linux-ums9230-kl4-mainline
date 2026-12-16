@@ -1219,9 +1219,6 @@ static void sc23xx_handle_ba_mgmt(struct sc23xx_dev *sdev, struct sk_buff *skb)
 
 	switch (hdr->type) {
 	case SC23XX_ADDBA_REQ:
-		pr_info("sc23xx-dbg RX addba tid=%d win_start=%u win_size=%u\n",
-			hdr->tid, le16_to_cpu(hdr->win.start),
-			le16_to_cpu(hdr->win.size));
 		sc23xx_rx_addba_req(sdev, hdr->sta_lut_index, hdr->tid,
 				    le16_to_cpu(hdr->win.start),
 				    le16_to_cpu(hdr->win.size));

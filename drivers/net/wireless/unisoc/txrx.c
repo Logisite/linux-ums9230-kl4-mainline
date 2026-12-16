@@ -4,6 +4,8 @@
  */
 
 #include <linux/of_reserved_mem.h>
+#include <linux/tcp.h>
+#include <linux/if_ether.h>
 #include <net/ip.h>
 
 #include "cmd.h"
