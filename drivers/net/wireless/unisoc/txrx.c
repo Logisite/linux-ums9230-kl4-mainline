@@ -515,6 +515,45 @@ int sc23xx_tx_fill_addr_list(struct sc23xx_dev *sdev,
 }
 EXPORT_SYMBOL_GPL(sc23xx_tx_fill_addr_list);
 
+unsigned int sc23xx_tx_queue_count(struct sc23xx_dev *sdev)
+{
+	struct sc23xx_buf *buf;
+	unsigned int count = 0;
+
+	spin_lock_bh(&sdev->tx_queue_lock);
+	list_for_each_entry(buf, &sdev->tx_queue, listnode)
+		count++;
+	spin_unlock_bh(&sdev->tx_queue_lock);
+
+	return count;
+}
+EXPORT_SYMBOL_GPL(sc23xx_tx_queue_count);
+
+/* True if the head-of-queue packet is EAPOL (must not be delayed). */
+bool sc23xx_tx_queue_head_is_eapol(struct sc23xx_dev *sdev)
+{
+	struct sc23xx_buf *buf;
+	bool ret = false;
+	__be16 proto;
+
+	spin_lock_bh(&sdev->tx_queue_lock);
+	buf = list_first_entry_or_null(&sdev->tx_queue, struct sc23xx_buf,
+				       listnode);
+	if (buf) {
+		unsigned int off = sizeof(struct sc23xx_addr) +
+			sizeof(struct sc23xx_tx_data_hdr) +
+			offsetof(struct ethhdr, h_proto);
+
+		if (buf->skb->len >= off + sizeof(proto) &&
+		    !skb_copy_bits(buf->skb, off, &proto, sizeof(proto)))
+			ret = (proto == htons(ETH_P_PAE));
+	}
+	spin_unlock_bh(&sdev->tx_queue_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(sc23xx_tx_queue_head_is_eapol);
+
 void sc23xx_free_txrx_buffers(struct sc23xx_dev *sdev)
 {
 	struct device *dev = wiphy_dev(sdev->wiphy);

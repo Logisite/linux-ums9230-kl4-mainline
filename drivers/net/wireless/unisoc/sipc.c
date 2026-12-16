@@ -10,7 +10,7 @@
 #include "txrx.h"
 
 #define SC23XX_SIPC_MAX_RX_BUF_ADDRS 52
-#define SC23XX_SIPC_MAX_TX_BUF_ADDRS 48
+#define SC23XX_SIPC_MAX_TX_BUF_ADDRS 62
 
 struct sc23xx_sipc {
 	struct sc23xx_dev sdev; /* must be first */
@@ -51,6 +51,22 @@ static const struct sc23xx_bus_ops sc23xx_sipc_ops = {
 	.tx_data = sc23xx_tx_data_dma,
 };
 
+/* TEMP instrumentation: TX batch histogram + rpmsg_send blocking time */
+static unsigned long dbg_tx_msgs, dbg_tx_hist[5], dbg_tx_send_us,
+	dbg_tx_send_calls, dbg_last_print;
+static unsigned int dbg_bucket(unsigned int n)
+{
+	if (n <= 1)
+		return 0;
+	if (n <= 7)
+		return 1;
+	if (n <= 31)
+		return 2;
+	if (n < SC23XX_SIPC_MAX_TX_BUF_ADDRS)
+		return 3;
+	return 4;
+}
+
 static int sc23xx_sipc_tx_task(void *priv)
 {
 	struct sc23xx_sipc *sipc_priv = priv;
@@ -71,6 +87,22 @@ static int sc23xx_sipc_tx_task(void *priv)
 		goto free_tx_list;
 
 	while (!kthread_should_stop()) {
+		if (!sc23xx_tx_fill_needed(sdev) &&
+		    !sc23xx_rx_fill_needed(sdev)) {
+			/* Brief spin-poll before sleeping (vendor-style):
+			 * bursty traffic pays no wakeup latency.
+			 */
+			u64 poll_end = ktime_get_ns() + 200000;
+
+			while (!kthread_should_stop() &&
+			       ktime_get_ns() < poll_end &&
+			       !sc23xx_tx_fill_needed(sdev) &&
+			       !sc23xx_rx_fill_needed(sdev)) {
+				cpu_relax();
+				cond_resched();
+			}
+		}
+
 		if (!sc23xx_tx_fill_needed(sdev) &&
 		    !sc23xx_rx_fill_needed(sdev)) {
 			mutex_lock(&sdev->pwr_state_lock);
@@ -97,9 +129,44 @@ static int sc23xx_sipc_tx_task(void *priv)
 					  ret);
 		}
 
+		if (sc23xx_tx_fill_needed(sdev) &&
+		    !sc23xx_tx_queue_head_is_eapol(sdev)) {
+			/* Coalesce by spin-polling for a fuller batch:
+			 * absolute ktime deadline (500us), wakeups cannot
+			 * extend it, EAPOL never delayed (checked above).
+			 */
+			u64 deadline = ktime_get_ns() + 500000;
+			unsigned int spins = 0;
+
+			while (!kthread_should_stop() &&
+			       ktime_get_ns() < deadline &&
+			       sc23xx_tx_queue_count(sdev) <
+				       SC23XX_SIPC_MAX_TX_BUF_ADDRS) {
+				cpu_relax();
+				if (++spins >= 64) {
+					cond_resched();
+					spins = 0;
+				}
+			}
+		}
+
 		if (!sc23xx_tx_fill_addr_list(sdev, tx_list, &len,
 					      SC23XX_SIPC_MAX_TX_BUF_ADDRS)) {
+			unsigned int cnt = get_unaligned_le16(&tx_list->count);
+			u64 t0 = ktime_get_ns();
+
 			ret = rpmsg_send(sipc_priv->data0, tx_list, len);
+			dbg_tx_send_us += div_u64(ktime_get_ns() - t0, 1000);
+			dbg_tx_send_calls++;
+			dbg_tx_msgs++;
+			dbg_tx_hist[dbg_bucket(cnt)]++;
+			if (time_after(jiffies, dbg_last_print + HZ * 5)) {
+				dbg_last_print = jiffies;
+				pr_info("sc23xx-dbg tx_msgs=%lu hist[1,2-7,8-31,32-47,48]=[%lu,%lu,%lu,%lu,%lu] send_us=%lu calls=%lu\n",
+					dbg_tx_msgs, dbg_tx_hist[0], dbg_tx_hist[1],
+					dbg_tx_hist[2], dbg_tx_hist[3], dbg_tx_hist[4],
+					dbg_tx_send_us, dbg_tx_send_calls);
+			}
 			if (ret)
 				wiphy_err(sdev->wiphy, "data tx failed: %d\n",
 					  ret);

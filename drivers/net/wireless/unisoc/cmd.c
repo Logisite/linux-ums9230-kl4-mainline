@@ -1050,6 +1050,8 @@ static void sc23xx_handle_connect(struct sc23xx_vif *vif, struct sk_buff *skb)
 	}
 
 	if (hdr->type == SC23XX_CONNECT_DONE) {
+		pr_info("sc23xx-dbg CONNECT_DONE signal=%d channel=%d\n",
+			hdr->signal, hdr->channel);
 		cfg80211_connect_bss(vif->wdev.netdev, hdr->bssid, bss,
 				     req_ie, req_ie_len, rsp_ie, rsp_ie_len,
 				     WLAN_STATUS_SUCCESS, GFP_KERNEL,
@@ -1217,6 +1219,9 @@ static void sc23xx_handle_ba_mgmt(struct sc23xx_dev *sdev, struct sk_buff *skb)
 
 	switch (hdr->type) {
 	case SC23XX_ADDBA_REQ:
+		pr_info("sc23xx-dbg RX addba tid=%d win_start=%u win_size=%u\n",
+			hdr->tid, le16_to_cpu(hdr->win.start),
+			le16_to_cpu(hdr->win.size));
 		sc23xx_rx_addba_req(sdev, hdr->sta_lut_index, hdr->tid,
 				    le16_to_cpu(hdr->win.start),
 				    le16_to_cpu(hdr->win.size));
@@ -1271,6 +1276,10 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff 
 		sta->ht_enabled = false;
 	}
 	spin_unlock_irq(&sdev->sta_lock);
+
+	pr_info("sc23xx-dbg STA LUT idx=%d action=%d ht=%d vht=%d\n",
+		hdr->sta_lut_index, hdr->action, sta->ht_enabled,
+		hdr->vht_enabled);
 
 	if (sta->ht_enabled)
 		queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup, 0);
