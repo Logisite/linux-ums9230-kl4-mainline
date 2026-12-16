@@ -259,6 +259,10 @@ static int sc23xx_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wde
 
 	cancel_work_sync(&vif->mc_work);
 
+	napi_disable(&vif->napi);
+	netif_napi_del(&vif->napi);
+	skb_queue_purge(&vif->rx_q);
+
 	cfg80211_unregister_wdev(wdev);
 
 	return 0;

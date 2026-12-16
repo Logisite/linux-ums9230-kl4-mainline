@@ -75,6 +75,7 @@ struct sc23xx_sta {
 	bool ht_enabled;
 	u8 addba_retries;
 	u8 ctx_id;
+	u16 tx_ba_done;
 	u8 addr[ETH_ALEN];
 	struct sc23xx_reorder_data r[SC23XX_MAX_TID_NUM];
 	struct delayed_work tx_ba_setup;

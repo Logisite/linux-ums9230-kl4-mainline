@@ -698,45 +698,56 @@ void sc23xx_cmd_tx_addba_req(struct work_struct *work)
 		container_of(work, struct sc23xx_sta, tx_ba_setup.work);
 	struct sc23xx_dev *sdev = sta->sdev;
 	u8 sta_lut_idx = SC23XX_STA_IDX_MIN + (sta - sdev->sta);
+	static const u8 tids[] = { 0, 6 };	/* BE data, VO (ACKs) */
 	struct sc23xx_req_tx_addba *req;
 	struct sk_buff *skb, *rskb;
 	u16 capab;
-	int ret;
+	int ret, i;
 
 	if (!sta->ht_enabled || !sta->addba_retries)
 		return;
 
-	skb = sc23xx_cmd_alloc_skb(CMD_ADDBA_REQ, sizeof(*req), sta->ctx_id);
-	if (!skb)
-		return;
+	for (i = 0; i < ARRAY_SIZE(tids); i++) {
+		u8 tid = tids[i];
 
-	req = skb_put(skb, sizeof(*req));
+		if (sta->tx_ba_done & BIT(tid))
+			continue;
 
-	req->sta_lut_index = sta_lut_idx;
-	memcpy(req->addr, sta->addr, ETH_ALEN);
-	req->dialog_token = 1;
-	req->timeout = 0;
+		skb = sc23xx_cmd_alloc_skb(CMD_ADDBA_REQ, sizeof(*req), sta->ctx_id);
+		if (!skb)
+			return;
 
-	capab = IEEE80211_ADDBA_PARAM_POLICY_MASK;
-	/* only tid 0 is used at the moment */
-	capab |= u16_encode_bits(SC23XX_TX_BA_WIN_SIZE,
-				 IEEE80211_ADDBA_PARAM_BUF_SIZE_MASK);
-	req->addba_param = cpu_to_le16(capab);
+		req = skb_put(skb, sizeof(*req));
 
-	ret = sc23xx_send_cmd_wait(sdev, skb, &rskb, 1);
-	if (ret || rskb->data[0]) {
-		if (!ret)
-			dev_kfree_skb(rskb);
-		sta->addba_retries--;
-		wiphy_warn(sdev->wiphy,
-			   "tx addba for sta %d failed, %d retries left\n",
-			   sta_lut_idx, sta->addba_retries);
-		if (sta->addba_retries)
-			queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
-					   msecs_to_jiffies(2000));
-	} else {
-		sta->addba_retries = 0;
+		req->sta_lut_index = sta_lut_idx;
+		memcpy(req->addr, sta->addr, ETH_ALEN);
+		req->dialog_token = 1;
+		req->timeout = 0;
+
+		capab = IEEE80211_ADDBA_PARAM_POLICY_MASK;
+		capab |= u16_encode_bits(tid, IEEE80211_ADDBA_PARAM_TID_MASK);
+		capab |= u16_encode_bits(SC23XX_TX_BA_WIN_SIZE,
+					 IEEE80211_ADDBA_PARAM_BUF_SIZE_MASK);
+		req->addba_param = cpu_to_le16(capab);
+
+		ret = sc23xx_send_cmd_wait(sdev, skb, &rskb, 1);
+		if (ret || rskb->data[0]) {
+			if (!ret)
+				dev_kfree_skb(rskb);
+			sta->addba_retries--;
+			wiphy_warn(sdev->wiphy,
+				   "tx addba tid %d for sta %d failed, %d retries left\n",
+				   tid, sta_lut_idx, sta->addba_retries);
+			if (sta->addba_retries)
+				queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
+						   msecs_to_jiffies(2000));
+			return;
+		}
+
+		sta->tx_ba_done |= BIT(tid);
+		pr_info("sc23xx-dbg TX addba tid %d established\n", tid);
 	}
+	sta->addba_retries = 0;
 }
 
 int sc23xx_cmd_addba_rsp(struct sc23xx_dev *sdev, struct sc23xx_sta *sta,
@@ -1267,10 +1278,13 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff 
 		sta->ht_enabled = hdr->ht_enabled;
 		sta->addba_retries = 3;
 		sta->ctx_id = hdr->ctx_id;
+		if (hdr->action == SC23XX_ADD_LUT_IDX)
+			sta->tx_ba_done = 0;
 		memcpy(sta->addr, hdr->addr, ETH_ALEN);
 	} else {
 		sta->valid = false;
 		sta->ht_enabled = false;
+		sta->tx_ba_done = 0;
 	}
 	spin_unlock_irq(&sdev->sta_lock);
 

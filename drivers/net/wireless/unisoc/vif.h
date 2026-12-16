@@ -49,6 +49,10 @@ struct sc23xx_vif {
 
 	enum sc23xx_connect_state state;
 	u8 bssid[ETH_ALEN];
+
+	struct napi_struct napi;
+	struct sk_buff_head rx_q;
+	spinlock_t rx_q_lock;
 };
 
 struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,

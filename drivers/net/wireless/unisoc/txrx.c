@@ -81,7 +81,11 @@ void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb)
 	skb->protocol = eth_type_trans(skb, ndev);
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += len;
-	netif_rx(skb);
+
+	spin_lock(&vif->rx_q_lock);
+	skb_queue_tail(&vif->rx_q, skb);
+	spin_unlock(&vif->rx_q_lock);
+	napi_schedule(&vif->napi);
 
 out_unlock:
 	srcu_read_unlock(&sdev->vif_srcu, srcu_idx);
@@ -283,6 +287,37 @@ void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
 }
 EXPORT_SYMBOL_GPL(sc23xx_rx_msg);
 
+/* Classify the packet's WMM TID. Pure TCP ACKs go to the voice queue so
+ * they are never stuck behind bulk data; everything else follows the
+ * socket priority (0 by default). Both TIDs get their own BA session.
+ */
+static u8 sc23xx_tid_for_skb(struct sk_buff *skb)
+{
+	unsigned int off = ETH_HLEN;
+	const struct iphdr *ip;
+	const struct tcphdr *th;
+	__be16 proto;
+
+	if (skb->len < off + sizeof(proto))
+		goto prio;
+	memcpy(&proto, skb->data + offsetof(struct ethhdr, h_proto),
+	       sizeof(proto));
+	if (proto != htons(ETH_P_IP) || skb->len < off + sizeof(*ip))
+		goto prio;
+	ip = (void *)(skb->data + off);
+	if (ip->protocol != IPPROTO_TCP || ip->ihl < 5)
+		goto prio;
+	off += ip->ihl * 4;
+	if (skb->len < off + sizeof(*th))
+		goto prio;
+	th = (void *)(skb->data + off);
+	if (th->ack && !th->syn && !th->fin && !th->rst &&
+	    ntohs(ip->tot_len) == ip->ihl * 4 + th->doff * 4)
+		return 6;	/* pure ACK -> WMM voice */
+prio:
+	return skb->priority & 0xf;
+}
+
 /* Called from ndo_start_xmit (softirqs disabled) */
 void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 {
@@ -291,6 +326,7 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 	unsigned long flags;
 	u16 tx_len = skb->len;
 	u8 i, tx_flags = 0;
+	u8 tid = sc23xx_tid_for_skb(skb);
 
 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
 		u8 protocol = 0;
@@ -312,6 +348,7 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 
 	hdr->common.type = SC23XX_HDR_TYPE_DATA;
 	hdr->common.ctx_id = vif->idx;
+	hdr->msdu_tid = tid;
 	put_unaligned_le16(tx_len, &hdr->pkt_len);
 	hdr->offset = sizeof(*hdr);
 	hdr->tx_flags = tx_flags;

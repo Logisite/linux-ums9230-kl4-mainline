@@ -173,6 +173,28 @@ static const struct net_device_ops sc23xx_netdev_ops = {
 	.ndo_set_rx_mode = sc23xx_set_multicast,
 };
 
+static int sc23xx_napi_poll(struct napi_struct *napi, int budget)
+{
+	struct sc23xx_vif *vif = container_of(napi, struct sc23xx_vif, napi);
+	struct net_device *ndev = vif->wdev.netdev;
+	struct sk_buff *skb;
+	int done = 0;
+
+	while (done < budget) {
+		skb = skb_dequeue(&vif->rx_q);
+		if (!skb)
+			break;
+		if (netif_receive_skb(skb) == NET_RX_DROP)
+			ndev->stats.rx_dropped++;
+		done++;
+	}
+
+	if (done < budget)
+		napi_complete_done(napi, done);
+
+	return done;
+}
+
 struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
 				  enum nl80211_iftype iftype)
 {
@@ -189,6 +211,9 @@ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
 	vif = netdev_priv(ndev);
 	mutex_init(&vif->scan_lock);
 	vif->sdev = sdev;
+	skb_queue_head_init(&vif->rx_q);
+	spin_lock_init(&vif->rx_q_lock);
+	netif_napi_add(ndev, &vif->napi, sc23xx_napi_poll);
 
 	INIT_WORK(&vif->mc_work, sc23xx_multicast_work);
 
@@ -244,6 +269,8 @@ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
 	ret = cfg80211_register_netdevice(ndev);
 	if (ret)
 		goto err_remove_vif;
+
+	napi_enable(&vif->napi);
 
 	return vif;
 
