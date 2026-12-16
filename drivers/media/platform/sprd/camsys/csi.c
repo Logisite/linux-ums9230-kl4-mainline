@@ -68,6 +68,39 @@ static int sprd_csi_s_stream(struct v4l2_subdev *sd, int enable)
 	if (enable) {
 		csi->hw->connect_dcam(csi, 1);
 
+		/* KL4: mirror vendor csi_api_open sequence (sprd_sensor.ko
+		 * disassembly) - steps mainline misses, needed for frames
+		 * on KL4 (receiver saw signal on port0 but no frames):
+		 * - ANLG_PHY 0xb4 bits 22/23 set (csi_phy_testclr_init)
+		 * - MM_AHB reg0 bit per csi index (csi_controller_enable:
+		 *   idx0=BIT6, idx1=BIT5, idx2=BIT4)
+		 * - CSI_PHY_TEST_CTRL0 TESTCLR pulse (csi_phy_testclr)
+		 */
+		regmap_set_bits(csi->camsys->anlg_phy_regs, 0x00b4,
+				BIT(22) | BIT(23));
+		regmap_set_bits(csi->camsys->cam_ahb_regs, 0x0000,
+				BIT(6 - csi->index));
+		writel(readl(csi->regs + CSI_PHY_TEST_CTRL0) |
+		       CSI_PHY_TESTCLR, csi->regs + CSI_PHY_TEST_CTRL0);
+		readl(csi->regs + CSI_PHY_TEST_CTRL0);
+		writel(readl(csi->regs + CSI_PHY_TEST_CTRL0) &
+		       ~CSI_PHY_TESTCLR, csi->regs + CSI_PHY_TEST_CTRL0);
+
+		/* KL4: vendor csi_ahb_reset pulse on MM_AHB+4
+		 * (bits per idx: 0=BIT9,1=BIT8,2=BIT7, 4.3ms) plus
+		 * MM_AHB+0x13c BIT15 set (csi_api_open). Mainline
+		 * never pulses AHB reset after probe; stale CSI
+		 * state then breaks later streams (intermittent
+		 * frame delivery observed 2026-12-15).
+		 */
+		regmap_set_bits(csi->camsys->cam_ahb_regs, 0x0004,
+				BIT(9 - csi->index));
+		udelay(4295);
+		regmap_clear_bits(csi->camsys->cam_ahb_regs, 0x0004,
+				  BIT(9 - csi->index));
+		regmap_set_bits(csi->camsys->cam_ahb_regs, 0x013c, BIT(15));
+
+
 		writel(0, csi->regs + CSI_RST_CSI2_N);
 		writel(1, csi->regs + CSI_RST_CSI2_N);
 		writel(1, csi->regs + CSI_PHY_PD_N);
@@ -80,6 +113,14 @@ static int sprd_csi_s_stream(struct v4l2_subdev *sd, int enable)
 		if (ret < 0)
 			return ret;
 		writel(ret - 1, csi->regs + CSI_LANE_NUMBER);
+
+		/* KL4: vendor unmask all CSI errors after lane config
+		 * (csi_api_open tail): MASK0/MASK1 + CPHY_ERR2_MASK.
+		 */
+		writel(0x1ffffff, csi->regs + CSI_MASK0);
+		writel(0x0ffffff, csi->regs + CSI_MASK1);
+		writel(7, csi->regs + CSI_CPHY_ERR2_MASK);
+
 	} else {
 		writel(0, csi->regs + CSI_PHY_PD_N);
 		csi->hw->setup_phy(csi, 0);
