@@ -16,7 +16,7 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 
-#define HI846_MEDIA_BUS_FORMAT		MEDIA_BUS_FMT_SGBRG10_1X10
+#define HI846_MEDIA_BUS_FORMAT		MEDIA_BUS_FMT_SGRBG10_1X10
 #define HI846_RGB_DEPTH			10
 
 /* Frame length lines / vertical timings */
